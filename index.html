@@ -119,6 +119,7 @@ dialog h2{margin:0 0 16px;font-size:24px;letter-spacing:-.02em}dialog form{displ
 <dialog id="settings"><h2>Quality and devices</h2><form method="dialog">
   <label>Screen stream<select id="q"></select></label>
   <label>Best for<select id="mode"><option value="motion">Games and video: keep it smooth</option><option value="detail">Text and code: keep it sharp</option></select></label>
+  <label>Shared sound<select id="sound"><option value="tab">Tab only: no echo</option><option value="all">Whole computer: friends may hear themselves</option></select></label>
   <label>Camera<select id="camq"></select></label>
   <p class="dim" id="need"></p>
   <label>Microphone<select id="micDev"></select></label>
@@ -203,7 +204,7 @@ async function blocked(who) {
 
 /* ---------- My own mic, camera and screen ---------- */
 const me = { id: null, name: store.get("name", ""), wantMic: true, mic: null, cam: null, scr: null, scrAudio: null };
-const quality = { q: store.get("q", "1080p60"), mode: store.get("mode", "motion"), camq: store.get("camq", "720p30"), micDev: "", camDev: "" };
+const quality = { q: store.get("q", "1080p60"), mode: store.get("mode", "motion"), camq: store.get("camq", "720p30"), sound: store.get("sound", "tab"), micDev: "", camDev: "" };
 if (!SCREEN[quality.q]) quality.q = "1080p60";
 if (!CAMERA[quality.camq]) quality.camq = "720p30";
 
@@ -240,6 +241,16 @@ async function codecOrder(c) {
   return [...new Set([...good, "H264", "VP8", "VP9", "AV1", "H265"])];
 }
 let scrCodecs = ["H264", "VP8"];
+// Which codecs this machine can play back smoothly, per stream size. Friends use it to pick one.
+const canPlay = {};
+const canPlayReady = (async () => {
+  for (const q in SCREEN) { canPlay[q] = []; const c = SCREEN[q];
+    for (const [n, type] of [["AV1", "video/AV1"], ["H265", "video/H265"], ["H264", "video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034"], ["VP9", "video/VP9"], ["VP8", "video/VP8"]]) try {
+      const r = await navigator.mediaCapabilities.decodingInfo({ type: "webrtc", video: { contentType: type, width: c.w, height: c.h, framerate: c.fps, bitrate: c.mbps * 1e6 } });
+      if (r.supported && r.smooth) canPlay[q].push(n);
+    } catch {}
+  }
+})();
 
 async function startShare() {
   if (!navigator.mediaDevices.getDisplayMedia) return toast("This browser can't share its screen. Phones can stream the camera instead: set Camera to 1080p or 4K under Quality.");
@@ -249,18 +260,23 @@ async function startShare() {
     s = await navigator.mediaDevices.getDisplayMedia({
       video: { width: { ideal: c.w }, height: { ideal: c.h }, frameRate: { ideal: c.fps } },
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2, restrictOwnAudio: true },
-      systemAudio: "include", surfaceSwitching: "include", selfBrowserSurface: "exclude"
+      // Whole-computer sound contains your friends' voices from this call, so it echoes back to them.
+      systemAudio: quality.sound === "all" ? "include" : "exclude", windowAudio: quality.sound === "all" ? "system" : "exclude", surfaceSwitching: "include", selfBrowserSurface: "exclude"
     });
   } catch (e) { if (e.name !== "NotAllowedError") mediaError(e, "screen share"); return; }
   const t = s.getVideoTracks()[0];
   t.contentHint = quality.mode;
   scrCodecs = await codecOrder(c);
   if (t.readyState === "ended") return;
-  me.scr = t; me.scrAudio = s.getAudioTracks()[0] || null;
+  me.scr = t; me.scrAudio = s.getAudioTracks()[0] || null; let unsafe = false;
+  if (me.scrAudio && !soundIsSafe()) { me.scrAudio.stop(); me.scrAudio = null; unsafe = true; }
   t.onended = stopShare;
   changed();
-  if (!me.scrAudio) say(null, "You're sharing without sound. To include it, tick the audio box when you pick what to share.");
+  if (quality.sound === "all" && me.scrAudio && t.getSettings().displaySurface !== "browser") say(null, "You're sharing your whole computer's sound. If friends hear themselves, switch Shared sound to Tab only under Quality.");
+  else if (!me.scrAudio) say(null, unsafe || t.getSettings().displaySurface !== "browser" ? "Sharing without sound, so nobody hears an echo. To include sound, share a Chrome tab and tick its audio box." : "You're sharing without sound. To include it, tick the audio box when you pick the tab.");
 }
+// Only a tab's own sound is certain not to contain the call.
+const soundIsSafe = () => quality.sound === "all" || me.scr?.getSettings().displaySurface === "browser";
 function stopShare() { me.scr?.stop(); me.scrAudio?.stop(); me.scr = me.scrAudio = null; changed(); }
 
 /* ---------- One direct connection per friend ---------- */
@@ -271,6 +287,35 @@ function limits(key) {
   if (key === "scrAudio") return { maxBitrate: 256e3, priority: "high", networkPriority: "high" };
   const c = key === "scr" ? SCREEN[quality.q] : CAMERA[quality.camq];
   return { maxBitrate: c.mbps * 1e6, maxFramerate: c.fps, priority: key === "scr" ? "high" : "medium" };
+}
+
+/* Hold one resolution the connection can carry at full frame rate, instead of
+   letting it bounce up and down. Drops quickly when needed, climbs back carefully. */
+const STEPS = [2160, 1440, 1080, 720, 540, 360];
+function sizes(track) { // scale factors available for this capture, biggest first
+  const s = track?.getSettings() || {}, h = Math.min(s.width || 1920, s.height || 1080);
+  return [h, ...STEPS.filter(x => x < h * .9)].map(x => ({ h: x, scale: h / x, need: (s.width || 1920) * (s.height || 1080) * (x / h) ** 2 * SCREEN[quality.q].fps * .05 / 1e6 }));
+}
+class Steady {
+  constructor() { this.i = 0; this.life = 0; this.bad = this.cpu = this.good = this.age = 0; this.wait = 5; }
+  // room = Mbps the link has, sent = Mbps in use, why = what the encoder says limits it
+  next(list, room, sent, why) {
+    this.i = Math.min(this.i, list.length - 1); this.age++; this.life++;
+    const now = this.i, factor = list[now].need;
+    this.bad = room && room < factor * (this.life < 10 ? .5 : .85) && ( // allow time to measure the link first
+      why === "bandwidth" || sent > room * .6) ? this.bad + 1 : 0;
+    this.cpu = why === "cpu" ? this.cpu + 1 : 0;
+    const up = list[now - 1];
+    this.good = up && room > up.need * 1.15 && why !== "cpu" ? this.good + 1 : 0;
+    if ((this.bad >= 3 || this.cpu >= 5) && now < list.length - 1) {
+      if (this.rose && this.age < 30) this.wait = Math.min(this.wait * 2, 180); // that climb didn't hold
+      let i = now + 1; if (this.bad >= 3) while (i < list.length - 1 && list[i].need > room * .9) i++;
+      if (this.cpu >= 5) this.wait = Math.max(this.wait, 60);
+      this.i = i; this.rose = false;
+    } else if (this.good >= this.wait) { while (this.i && list[this.i - 1].need * 1.15 < room) this.i--; this.rose = true; }
+    if (this.i !== now) this.bad = this.cpu = this.good = this.age = 0;
+    return this.i !== now;
+  }
 }
 
 class Friend {
@@ -308,14 +353,15 @@ class Friend {
     if (!this.polite && this.stuck > 7) { const n = this.round + 1; this.send({ t: "reset", n }); this.reset(n); }
   }
   send(m) { if (this.conn.open) this.conn.send(m); }
-  sendState() { this.send({ t: "state", name: me.name, mic: !!me.mic && me.wantMic }); }
+  sendState() { this.send({ t: "state", name: me.name, mic: !!me.mic && me.wantMic, plays: canPlay }); }
   sync() { // make what we send match me.mic / me.cam / me.scr / me.scrAudio
     if (!this.opened || this.gone) return;
     for (const k of KEYS) {
       const track = me[k], cur = this.tx[k];
+      if (k === "scr" && !this.hello) continue; // wait to hear what they can play
       if (cur && cur.sender.track === track) continue;
       if (cur && track) { cur.sender.replaceTrack(track).catch(() => {}); continue; }
-      if (cur) { cur.stop(); delete this.tx[k]; }
+      if (cur) { cur.stop(); delete this.tx[k]; if (k === "scr") this.steady = null; }
       if (track) {
         const tr = this.tx[k] = this.pc.addTransceiver(track, { direction: "sendonly", sendEncodings: [limits(k)] });
         if (k === "scr") this.preferCodecs(tr);
@@ -325,7 +371,8 @@ class Friend {
   }
   preferCodecs(tr) {
     try {
-      const all = RTCRtpReceiver.getCapabilities("video").codecs, rank = c => { const i = scrCodecs.indexOf(c.mimeType.slice(6).toUpperCase()); return i < 0 ? 99 : i; };
+      const theirs = this.plays?.[quality.q], ok = n => !Array.isArray(theirs) || !theirs.length || theirs.includes(n);
+      const all = RTCRtpReceiver.getCapabilities("video").codecs, rank = c => { const n = c.mimeType.slice(6).toUpperCase(), i = scrCodecs.indexOf(n); return i < 0 ? 99 : i + (ok(n) ? 0 : 20); };
       tr.setCodecPreferences([...all].sort((a, b) => rank(a) - rank(b)));
     } catch {}
   }
@@ -334,7 +381,8 @@ class Friend {
     try {
       const p = s.getParameters(); if (!p.encodings?.length) return;
       Object.assign(p.encodings[0], limits(k)); if (this.relayed) p.encodings[0].maxBitrate = Math.min(p.encodings[0].maxBitrate, CONFIG.relayMbps * 1e6);
-      if (k === "scr") p.degradationPreference = quality.mode === "motion" ? "maintain-framerate" : "maintain-resolution";
+      if (k === "scr") p.encodings[0].scaleResolutionDownBy = quality.mode === "motion" && this.steady ? sizes(me.scr)[this.steady.i]?.scale || 1 : 1;
+      if (k === "scr") p.degradationPreference = "maintain-resolution"; // Steady picks the size, so the browser must not
       await s.setParameters(p);
     } catch {}
   }
@@ -359,8 +407,8 @@ class Friend {
     if (m.t === "reset") { if (m.n > this.round) this.reset(m.n); }
     else if (m.t === "state") {
       const first = !this.hello; this.hello = true;
-      this.name = String(m.name || "Friend").slice(0, 24); this.micOn = !!m.mic;
-      if (first) say(null, `${this.name} is here`);
+      this.name = String(m.name || "Friend").slice(0, 24); this.micOn = !!m.mic; this.plays = m.plays;
+      if (first) { say(null, `${this.name} is here`); this.sync(); }
       draw();
     } else if (m.t === "chat") say(this.name, String(m.text).slice(0, 2000));
     else if (m.t === "bye") this.drop();
@@ -382,6 +430,13 @@ class Friend {
     if (!hit) return;
     const now = [hit.localCandidateId, hit.remoteCandidateId].some(i => st.get(i)?.candidateType === "relay");
     if (now !== !!this.relayed) { this.relayed = now; for (const k of KEYS) this.tune(k); }
+  }
+  async steer(m) { // once a second while sharing
+    if (!this.tx.scr || quality.mode !== "motion" || !m?.h) return;
+    this.steady ||= new Steady();
+    const others = (this.tx.cam ? CAMERA[quality.camq].mbps : 0) + .4;
+    let room = m.room ? Math.max(m.room - others, m.room * .6) : 0; if (this.relayed && room) room = Math.min(room, CONFIG.relayMbps);
+    if (this.steady.next(sizes(me.scr), room, m.mbps, m.why)) await this.tune("scr");
   }
   got(key) { for (const mid in this.map) if (this.map[mid] === key && this.rx[mid]?.track.readyState === "live") return this.rx[mid]; return null; }
   drop() {
@@ -572,7 +627,7 @@ async function measure(ep, dir) {
   const dt = (r.timestamp - o.timestamp) / 1000, bytes = (r.bytesReceived ?? r.bytesSent) - (o.bytesReceived ?? o.bytesSent);
   const n = r.jitterBufferEmittedCount - o.jitterBufferEmittedCount, buf = n > 0 ? (r.jitterBufferDelay - o.jitterBufferDelay) / n * 1000 : 0;
   const local = pair && st.get(pair.localCandidateId), remote = pair && st.get(pair.remoteCandidateId);
-  return { h: r.frameHeight, w: r.frameWidth, fps: Math.round(r.framesPerSecond || 0), mbps: dt > 0 ? bytes * 8 / dt / 1e6 : 0, rtt: (pair?.currentRoundTripTime || 0) * 1000, buf, why: r.qualityLimitationReason, codec: codec?.mimeType?.slice(6), relay: local?.candidateType === "relay" || remote?.candidateType === "relay" };
+  return { room: (pair?.availableOutgoingBitrate || 0) / 1e6, h: r.frameHeight, w: r.frameWidth, fps: Math.round(r.framesPerSecond || 0), mbps: dt > 0 ? bytes * 8 / dt / 1e6 : 0, rtt: (pair?.currentRoundTripTime || 0) * 1000, buf, why: r.qualityLimitationReason, codec: codec?.mimeType?.slice(6), relay: local?.candidateType === "relay" || remote?.candidateType === "relay" };
 }
 function level(r) { try { return r.getSynchronizationSources()[0]?.audioLevel || 0; } catch { return 0; } }
 setInterval(() => { for (const p of peers.values()) { const m = p.got("mic"); tiles.get(p.id)?.box.classList.toggle("talk", !!m && p.micOn && level(m.receiver) > .02); } }, 250);
@@ -582,14 +637,15 @@ setInterval(async () => {
     p.watch(); await p.route();
     const s = p.got("scr"), t = tiles.get(p.id + "/s");
     if (s && t) { const m = await measure(s.receiver, "inbound-rtp"); if (m?.h) { t.stat.hidden = false; t.stat.textContent = `${m.w}×${m.h}, ${m.fps} fps, ${m.mbps.toFixed(1)} Mbps, about ${Math.max(1, Math.round(m.rtt / 2 + m.buf))} ms, ${m.codec || ""}${m.relay ? ", relayed" : ""}`; t.stat.title = "Delay is network plus buffering. Capture, encoding and your display add a little more."; } }
-    if (p.tx.scr) { const m = await measure(p.tx.scr.sender, "outbound-rtp"); if (m?.h) mine.push(m); }
+    if (p.tx.scr) { const m = await measure(p.tx.scr.sender, "outbound-rtp"); if (m?.h) { await p.steer(m); m.step = quality.mode === "motion" ? p.steady?.i || 0 : 0; mine.push(m); } }
   } catch {}
+  if (me.scrAudio) me.scrAudio.enabled = soundIsSafe(); // in case the share was switched to a whole screen
   const t = tiles.get("me/s");
   if (t) {
     const c = me.scr?.getSettings() || {}; t.stat.hidden = false;
     if (!mine.length) t.stat.textContent = `Capturing ${c.width || "?"}×${c.height || "?"}`;
     else { const w = mine.reduce((a, b) => b.h * b.fps < a.h * a.fps ? b : a), sum = mine.reduce((a, b) => a + b.mbps, 0);
-      t.stat.textContent = `Sending ${w.w}×${w.h}, ${w.fps} fps, ${sum.toFixed(1)} Mbps${w.why === "cpu" ? ". Your computer can't keep up, try a lower quality" : w.why === "bandwidth" ? ". Limited by internet speed" : ""}`; }
+      t.stat.textContent = `Sending ${w.w}×${w.h}, ${w.fps} fps, ${sum.toFixed(1)} Mbps${w.why === "cpu" ? ". Your computer can't keep up, try a lower quality" : w.step ? `. Holding ${Math.min(w.w, w.h)}p to stay smooth, your upload has room for about ${w.room.toFixed(0)} Mbps` : w.why === "bandwidth" ? ". Limited by internet speed" : ""}`; }
   }
 }, 1000);
 
@@ -618,7 +674,7 @@ $("join").onsubmit = async e => {
   if (me.wantMic) try { await openMic(); } catch (err) { me.wantMic = false; mediaError(err, "microphone"); }
   $("pre").srcObject = null; history.replaceState(null, "", "#" + room);
   $("lobby").hidden = true; $("room").hidden = false; $("chat").hidden = innerWidth < 820;
-  say(null, `Room ${room}. Anyone with the link can join.`); draw(); await loadRelay(); enter();
+  say(null, `Room ${room}. Anyone with the link can join.`); draw(); await Promise.all([loadRelay(), Promise.race([canPlayReady, new Promise(r => setTimeout(r, 1500))])]); enter();
 };
 $("copy").onclick = async () => { const u = location.href; try { await navigator.clipboard.writeText(u); toast("Invite link copied"); } catch { prompt("Copy this invite link", u); } };
 $("mic").onclick = async () => {
@@ -632,7 +688,8 @@ $("chatBtn").onclick = () => { $("chat").hidden = !$("chat").hidden; $("chatBtn"
 $("say").onsubmit = e => { e.preventDefault(); const text = $("msg").value.trim(); if (!text) return; for (const p of peers.values()) p.send({ t: "chat", text }); say(me.name, text); $("msg").value = ""; };
 $("leave").onclick = leave;
 for (const [id, set] of [["q", SCREEN], ["camq", CAMERA]]) { for (const k in set) $(id).append(new Option(set[k].label, k)); $(id).value = quality[id]; }
-$("mode").value = quality.mode;
+$("mode").value = quality.mode; $("sound").value = quality.sound;
+$("sound").onchange = () => { quality.sound = $("sound").value; store.set("sound", quality.sound); if (me.scr) toast("This applies the next time you share."); };
 $("setBtn").onclick = async () => {
   need(); $("settings").showModal();
   const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
@@ -640,7 +697,7 @@ $("setBtn").onclick = async () => {
 };
 for (const id of ["q", "mode"]) $(id).onchange = async () => {
   quality[id] = $(id).value; store.set(id, quality[id]); need();
-  if (me.scr) { const c = SCREEN[quality.q]; me.scr.contentHint = quality.mode; try { await me.scr.applyConstraints({ width: { ideal: c.w }, height: { ideal: c.h }, frameRate: { ideal: c.fps } }); } catch {} for (const p of peers.values()) p.tune("scr"); }
+  if (me.scr) { const c = SCREEN[quality.q]; me.scr.contentHint = quality.mode; try { await me.scr.applyConstraints({ width: { ideal: c.w }, height: { ideal: c.h }, frameRate: { ideal: c.fps } }); } catch {} for (const p of peers.values()) { p.steady = null; p.tune("scr"); } }
 };
 for (const id of ["camq", "camDev"]) $(id).onchange = async () => { quality[id] = $(id).value; if (id === "camq") store.set(id, quality[id]); need(); if (me.cam) { try { await openCam(); } catch (e) { mediaError(e, "camera"); } changed(); for (const p of peers.values()) p.tune("cam"); } };
 $("micDev").onchange = async () => { quality.micDev = $("micDev").value; if (me.mic) { try { await openMic(); } catch (e) { mediaError(e, "microphone"); } changed(); } };
