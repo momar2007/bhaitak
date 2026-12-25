@@ -72,6 +72,7 @@ header b{font-size:21px;letter-spacing:-.02em}
 #log b{color:var(--gold)}#log .sys{color:var(--dim);font-size:14px}
 #chat form{padding:10px;display:flex;gap:8px}
 #toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:var(--ink);color:var(--wall);padding:10px 18px;border-radius:12px;font-weight:600;max-width:min(560px,92vw);z-index:9}
+#wake{position:fixed;left:50%;top:76px;transform:translateX(-50%);z-index:8;padding:14px 24px}
 dialog{background:var(--wall);color:var(--ink);border:1px solid var(--line);border-radius:22px;padding:24px;width:min(460px,94vw)}
 dialog::backdrop{background:#120b14b8}
 dialog h2{margin:0 0 16px;font-size:24px;letter-spacing:-.02em}dialog form{display:grid;gap:16px}dialog p{margin:0}
@@ -123,6 +124,7 @@ dialog h2{margin:0 0 16px;font-size:24px;letter-spacing:-.02em}dialog form{displ
   <label>Microphone<select id="micDev"></select></label>
   <label>Camera device<select id="camDev"></select></label>
   <button class="primary">Done</button></form></dialog>
+<button id="wake" class="primary" hidden>Tap to see and hear your friends</button>
 <div id="toast" role="alert" hidden></div>
 
 <script>/*! PeerJS (MIT licence) https://peerjs.com */
@@ -142,11 +144,10 @@ const CONFIG = {
   // Introduces browsers to each other. Empty = PeerJS's free public server.
   // Your own: { host:"example.com", port:443, path:"/", secure:true }
   signal: {},
-  // STUN finds a direct route. TURN relays when a network blocks direct routes.
+  // STUN finds a direct route. The backup relay comes from RELAY_LINK at the top.
   ice: [
     { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun.cloudflare.com:3478" },
-    { urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"], username: "peerjs", credential: "peerjsp" }
+    { urls: "stun:stun.cloudflare.com:3478" }
   ],
   maxPeople: 8,
   relayMbps: 4 // cap per friend while relayed, so a free relay allowance lasts
@@ -505,9 +506,18 @@ function setTracks(t, list) {
   for (const x of t.stream.getTracks()) if (!want.includes(x)) t.stream.removeTrack(x);
   for (const x of want) if (!t.stream.getTracks().includes(x)) t.stream.addTrack(x);
   t.v.hidden = !want.some(x => x.kind === "video");
-  if (want.length && t.v.paused) t.v.play().catch(() => {});
+  play(t.v);
 }
-function put(parent, box) { if (box.parentNode !== parent) { parent.append(box); const v = box.querySelector("video"); v.play().catch(() => {}); } }
+// Browsers can refuse to start sound or video until you tap the page. Ask for that tap.
+function play(v) {
+  if (!v.paused || !v.srcObject?.getTracks().length) return;
+  v.play().then(() => { if (![...tiles.values()].some(stalled)) $("wake").hidden = true; }, e => { if (e.name === "NotAllowedError" && stalled({ v })) $("wake").hidden = false; });
+}
+const stalled = t => t.v.paused && !!t.v.srcObject?.getTracks().length;
+function playAll() { for (const t of tiles.values()) play(t.v); if (![...tiles.values()].some(stalled)) $("wake").hidden = true; }
+for (const ev of ["click", "touchend", "keydown"]) addEventListener(ev, playAll);
+setInterval(playAll, 1000);
+function put(parent, box) { if (box.parentNode !== parent) { parent.append(box); play(box.querySelector("video")); } }
 function draw() {
   if ($("room").hidden) return;
   const live = new Set(), screens = [];
