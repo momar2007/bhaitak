@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<script>
+// BACKUP RELAY: paste your credentials link between the quotes on the next line.
+const RELAY_LINK = "";
+</script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>Baithak: hang out and stream with friends</title>
@@ -144,7 +148,8 @@ const CONFIG = {
     { urls: "stun:stun.cloudflare.com:3478" },
     { urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"], username: "peerjs", credential: "peerjsp" }
   ],
-  maxPeople: 8
+  maxPeople: 8,
+  relayMbps: 4 // cap per friend while relayed, so a free relay allowance lasts
 };
 const SCREEN = {
   "4k60":    { label: "4K, 60 fps",    w: 3840, h: 2160, fps: 60, mbps: 45 },
@@ -167,6 +172,33 @@ function toast(t) { $("toast").textContent = t; $("toast").hidden = false; clear
 const COLORS = ["#f2a93b", "#5cc7b2", "#ff9a8b", "#b7a3f5", "#9fd06b", "#f59ac8", "#7fc0f5"];
 const colorOf = s => COLORS[[...s].reduce((a, c) => (a * 31 + c.codePointAt(0)) >>> 0, 7) % COLORS.length];
 const initial = n => ([...n.trim()][0] || "?").toUpperCase();
+
+/* ---------- Backup relay and network check ---------- */
+const rtc = () => ({ iceServers: CONFIG.ice });
+let relayState = RELAY_LINK ? "loading" : "none";
+async function loadRelay() {
+  if (!RELAY_LINK) return;
+  try {
+    const res = await fetch(RELAY_LINK.trim(), { signal: AbortSignal.timeout(7000) }); if (!res.ok) throw new Error(res.status);
+    const list = await res.json(); if (!Array.isArray(list) || !list.length) throw new Error("empty");
+    CONFIG.ice = [...CONFIG.ice.slice(0, 2), ...list]; relayState = "ready";
+  } catch (e) { relayState = "broken"; console.warn("baithak relay", e); toast("The backup relay link isn't working. Check RELAY_LINK in index.html."); }
+}
+// Which kinds of route can this browser use? srflx = direct, relay = backup.
+async function checkNetwork() {
+  const pc = new RTCPeerConnection(rtc()), found = new Set();
+  pc.createDataChannel("x"); pc.onicecandidate = e => e.candidate && found.add(e.candidate.type);
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(ok => { pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && ok(); setTimeout(ok, 6000); });
+  pc.close(); return found;
+}
+let trouble = "", warned = false;
+async function blocked(who) {
+  trouble = who; status(); if (warned) return; warned = true;
+  const f = await checkNetwork().catch(() => new Set());
+  say(null, `${who} Your side: direct route ${f.has("srflx") ? "OK" : "blocked by this network"}, backup relay ${f.has("relay") ? "OK" : relayState === "broken" ? "link not working" : relayState === "none" ? "not set up" : "not reachable"}.`);
+  if (!f.has("relay")) say(null, "Try turning off any VPN, or switching between Wi-Fi and a phone hotspot. A backup relay fixes this for good.");
+}
 
 /* ---------- My own mic, camera and screen ---------- */
 const me = { id: null, name: store.get("name", ""), wantMic: true, mic: null, cam: null, scr: null, scrAudio: null };
@@ -245,21 +277,34 @@ class Friend {
     this.id = conn.peer; this.conn = conn; this.name = "Friend"; this.micOn = false;
     this.polite = me.id > this.id; this.tx = {}; this.map = {}; this.rx = {}; this.queue = Promise.resolve();
     this.seen = Date.now(); this.opened = false; this.making = false; this.ignoring = false;
-    this.pc = new RTCPeerConnection({ iceServers: CONFIG.ice, bundlePolicy: "max-bundle" });
-    this.pc.onnegotiationneeded = () => this.offer();
-    this.pc.onicecandidate = e => e.candidate && this.send({ t: "ice", c: e.candidate.toJSON() });
-    this.pc.onconnectionstatechange = () => { if (this.pc.connectionState === "failed") this.pc.restartIce(); draw(); };
-    this.pc.ontrack = e => {
+    this.round = 0; this.makePc();
+    conn.on("data", m => { this.seen = Date.now(); if (m && typeof m === "object") this.queue = this.queue.then(() => this.receive(m)).catch(err => console.warn("baithak", err)); });
+    conn.on("close", () => this.drop());
+    conn.on("error", () => {});
+    const open = () => { if (this.opened) return; this.opened = true; trouble = ""; this.sendState(); this.sync(); draw(); };
+    conn.open ? open() : conn.on("open", open);
+    setTimeout(() => { if (!this.opened && !this.gone) { if (!warned) blocked("A friend is in this room, but your networks can't connect."); this.drop(); } }, 25000);
+  }
+  makePc() {
+    const pc = this.pc = new RTCPeerConnection({ ...rtc(), bundlePolicy: "max-bundle" });
+    pc.onnegotiationneeded = () => pc === this.pc && this.offer();
+    pc.onicecandidate = e => e.candidate && pc === this.pc && this.send({ t: "ice", n: this.round, c: e.candidate.toJSON() });
+    pc.onconnectionstatechange = () => { if (pc !== this.pc) return; if (pc.connectionState === "connected") this.stuck = 0; if (pc.connectionState === "failed") pc.restartIce(); draw(); };
+    pc.ontrack = e => {
       this.rx[e.transceiver.mid] = e;
       // Show frames as soon as they arrive instead of building up a buffer.
       if (e.track.kind === "video") { try { e.receiver.jitterBufferTarget = 0; } catch {} try { e.receiver.playoutDelayHint = 0; } catch {} }
     };
-    conn.on("data", m => { this.seen = Date.now(); if (m && typeof m === "object") this.queue = this.queue.then(() => this.receive(m)).catch(err => console.warn("baithak", err)); });
-    conn.on("close", () => this.drop());
-    conn.on("error", () => {});
-    const open = () => { this.opened = true; this.sendState(); this.sync(); draw(); };
-    conn.open ? open() : conn.on("open", open);
-    setTimeout(() => { if (!this.opened) this.drop(); }, 20000);
+  }
+  // Rebuild the media link from scratch, on both sides, keeping the same friend.
+  reset(n) {
+    const old = this.pc; this.round = n; this.stuck = 0; this.tx = {}; this.map = {}; this.rx = {}; this.making = this.ignoring = false; this.relayed = false;
+    this.makePc(); old.onnegotiationneeded = old.onicecandidate = old.ontrack = old.onconnectionstatechange = null; old.close(); this.sync(); draw();
+  }
+  watch() { // called every second
+    const busy = Object.keys(this.tx).length || Object.keys(this.map).length;
+    this.stuck = this.opened && busy && this.pc.connectionState !== "connected" ? (this.stuck || 0) + 1 : 0;
+    if (!this.polite && this.stuck > 7) { const n = this.round + 1; this.send({ t: "reset", n }); this.reset(n); }
   }
   send(m) { if (this.conn.open) this.conn.send(m); }
   sendState() { this.send({ t: "state", name: me.name, mic: !!me.mic && me.wantMic }); }
@@ -287,7 +332,7 @@ class Friend {
     const s = this.tx[k]?.sender; if (!s) return;
     try {
       const p = s.getParameters(); if (!p.encodings?.length) return;
-      Object.assign(p.encodings[0], limits(k));
+      Object.assign(p.encodings[0], limits(k)); if (this.relayed) p.encodings[0].maxBitrate = Math.min(p.encodings[0].maxBitrate, CONFIG.relayMbps * 1e6);
       if (k === "scr") p.degradationPreference = quality.mode === "motion" ? "maintain-framerate" : "maintain-resolution";
       await s.setParameters(p);
     } catch {}
@@ -302,15 +347,16 @@ class Friend {
     try { await this.pc.setLocalDescription({ type: d.type, sdp: this.boost(d.sdp) }); }
     catch (e) { if (e.name === "InvalidStateError") throw e; await this.pc.setLocalDescription(d); }
     const map = {}; for (const k of KEYS) if (this.tx[k]?.mid != null) map[this.tx[k].mid] = k;
-    const l = this.pc.localDescription; this.send({ t: "sdp", d: { type: l.type, sdp: l.sdp }, map });
+    const l = this.pc.localDescription; this.send({ t: "sdp", n: this.round, d: { type: l.type, sdp: l.sdp }, map });
   }
   async offer() {
     try { this.making = true; const o = await this.pc.createOffer(); if (this.pc.signalingState === "stable") await this.setLocal(o); }
     catch (e) { if (!this.gone && e.name !== "InvalidStateError") console.warn("baithak offer", e); } finally { this.making = false; }
   }
   async receive(m) {
-    if (this.gone) return;
-    if (m.t === "state") {
+    if (this.gone || ((m.t === "sdp" || m.t === "ice") && (m.n || 0) !== this.round)) return;
+    if (m.t === "reset") { if (m.n > this.round) this.reset(m.n); }
+    else if (m.t === "state") {
       const first = !this.hello; this.hello = true;
       this.name = String(m.name || "Friend").slice(0, 24); this.micOn = !!m.mic;
       if (first) say(null, `${this.name} is here`);
@@ -327,6 +373,14 @@ class Friend {
       for (const k of KEYS) this.tune(k);
       draw();
     }
+  }
+  async route() { // relayed calls get a lower cap
+    let hit = null; const st = await this.pc.getStats();
+    st.forEach(s => { if (s.type === "transport" && s.selectedCandidatePairId) hit = st.get(s.selectedCandidatePairId); });
+    if (!hit) st.forEach(s => { if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") hit = s; });
+    if (!hit) return;
+    const now = [hit.localCandidateId, hit.remoteCandidateId].some(i => st.get(i)?.candidateType === "relay");
+    if (now !== !!this.relayed) { this.relayed = now; for (const k of KEYS) this.tune(k); }
   }
   got(key) { for (const mid in this.map) if (this.map[mid] === key && this.rx[mid]?.track.readyState === "live") return this.rx[mid]; return null; }
   drop() {
@@ -345,7 +399,7 @@ function changed() { for (const p of peers.values()) { p.sendState(); p.sync(); 
    list of people. If they leave, someone else takes that job over. */
 let main = null, desk = null, deskLink = null, owner = null, room = "", closing = false, retry, lastRoster = 0;
 const members = new Map(), roomId = () => "baithak-room-" + room;
-const peerOpts = () => ({ ...CONFIG.signal, config: { iceServers: CONFIG.ice }, debug: 0 });
+const peerOpts = () => ({ ...CONFIG.signal, config: rtc(), debug: 0 });
 
 function enter() {
   main = new Peer(undefined, peerOpts());
@@ -374,6 +428,8 @@ function attach() {
   });
   d.on("disconnected", () => setTimeout(() => { if (!closing && !d.destroyed && d.disconnected) d.reconnect(); }, 2500));
   d.on("connection", c => {
+    setTimeout(() => { if (!c.open && !c.met && !closing && d === desk && !members.size) blocked("Someone is trying to join, but your networks can't connect."); }, 14000);
+    c.on("open", () => { c.met = true; });
     c.on("data", m => {
       if (m?.t === "hello") {
         if (!members.has(c) && members.size + 1 >= CONFIG.maxPeople) { c.send({ t: "full" }); return; }
@@ -402,7 +458,7 @@ function dialDesk() {
   });
   c.on("close", () => { if (deskLink === c) again(); });
   c.on("error", () => {});
-  setTimeout(() => { if (!ok && deskLink === c) again(); }, 9000);
+  setTimeout(() => { if (!ok && deskLink === c) { blocked("Found the room, but your networks can't connect."); again(); } }, 14000);
 }
 function meet(ids) {
   for (const id of ids) if (typeof id === "string" && id > me.id && !peers.has(id) && !main.disconnected) {
@@ -482,7 +538,7 @@ function draw() {
 }
 function status() {
   const n = [...peers.values()].filter(p => p.hello).length;
-  $("net").textContent = !me.id ? "Connecting…" : n ? `${n + 1} people here` : "Just you so far. Send the invite link.";
+  $("net").textContent = !me.id ? "Connecting…" : n ? `${n + 1} people here` : trouble ? trouble : "Just you so far. Send the invite link.";
 }
 function say(who, text) {
   const near = $("log").scrollHeight - $("log").scrollTop - $("log").clientHeight < 60, d = el("div", who ? "" : "sys");
@@ -513,6 +569,7 @@ setInterval(() => { for (const p of peers.values()) { const m = p.got("mic"); ti
 setInterval(async () => {
   const mine = [];
   for (const p of [...peers.values()]) try {
+    p.watch(); await p.route();
     const s = p.got("scr"), t = tiles.get(p.id + "/s");
     if (s && t) { const m = await measure(s.receiver, "inbound-rtp"); if (m?.h) { t.stat.hidden = false; t.stat.textContent = `${m.w}×${m.h}, ${m.fps} fps, ${m.mbps.toFixed(1)} Mbps, about ${Math.max(1, Math.round(m.rtt / 2 + m.buf))} ms, ${m.codec || ""}${m.relay ? ", relayed" : ""}`; t.stat.title = "Delay is network plus buffering. Capture, encoding and your display add a little more."; } }
     if (p.tx.scr) { const m = await measure(p.tx.scr.sender, "outbound-rtp"); if (m?.h) mine.push(m); }
@@ -551,7 +608,7 @@ $("join").onsubmit = async e => {
   if (me.wantMic) try { await openMic(); } catch (err) { me.wantMic = false; mediaError(err, "microphone"); }
   $("pre").srcObject = null; history.replaceState(null, "", "#" + room);
   $("lobby").hidden = true; $("room").hidden = false; $("chat").hidden = innerWidth < 820;
-  say(null, `Room ${room}. Anyone with the link can join.`); draw(); enter();
+  say(null, `Room ${room}. Anyone with the link can join.`); draw(); await loadRelay(); enter();
 };
 $("copy").onclick = async () => { const u = location.href; try { await navigator.clipboard.writeText(u); toast("Invite link copied"); } catch { prompt("Copy this invite link", u); } };
 $("mic").onclick = async () => {
